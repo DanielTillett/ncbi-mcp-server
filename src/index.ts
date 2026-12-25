@@ -1,352 +1,284 @@
 #!/usr/bin/env node
 
-/**
- * NCBI E-utilities MCP Server
- * Single-tool server providing access to NCBI databases (Gene, Protein,
- * Nucleotide, OMIM) via the Entrez E-utilities API.
- */
-
+import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import axios, { AxiosInstance, AxiosError } from 'axios';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import axios from 'axios';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+const searches = {
+  search_gene: 'gene',
+  search_protein: 'protein',
+  search_nucleotide: 'nucleotide',
+  search_omim: 'omim',
+} as const;
 
-function txt(data: unknown) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
-  };
-}
-
-function err(msg: string) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify({ error: msg }) }],
-    isError: true as const,
-  };
-}
-
-/** NCBI rate-limit: 3 requests/sec without API key. 350ms gap is safe. */
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-// ---------------------------------------------------------------------------
-// API client
-// ---------------------------------------------------------------------------
-
-const BASE_URL = 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils';
-
-const COMMON_PARAMS = {
-  tool: 'ncbi-mcp-server',
-  email: 'mcp@example.com',
+const searchFields = ['query', 'limit'];
+const methodFields = {
+  search_gene: searchFields,
+  get_gene: ['gene_id'],
+  search_protein: searchFields,
+  get_protein: ['protein_id'],
+  search_nucleotide: searchFields,
+  get_gene_links: ['gene_id', 'link_db'],
+  search_omim: searchFields,
 };
+type Method = keyof typeof methodFields;
 
-const api: AxiosInstance = axios.create({
-  baseURL: BASE_URL,
+const inputSchema = {
+  type: 'object' as const,
+  properties: {
+    method: { type: 'string', enum: Object.keys(methodFields) },
+    query: {
+      type: 'string',
+      pattern: '\\S',
+      description: 'Entrez term for a search method.',
+    },
+    gene_id: {
+      type: 'string',
+      pattern: '^[1-9][0-9]*$',
+      description: 'NCBI Gene UID for get_gene or get_gene_links.',
+    },
+    protein_id: {
+      type: 'string',
+      pattern:
+        '^(?:[1-9][0-9]*|(?:[A-Za-z]|[0-9]+[A-Za-z_])[A-Za-z0-9_]*(?:\\.[0-9]+)?)$',
+      description: 'One protein UID or accession, optionally versioned.',
+    },
+    link_db: {
+      type: 'string',
+      pattern: '^[a-zA-Z][a-zA-Z0-9_]*$',
+      description:
+        'Target Entrez database for get_gene_links, such as omim (default) or pubmed.',
+    },
+    limit: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 100,
+      description: 'Maximum number of summaries per search. Defaults to 10.',
+    },
+  },
+  required: ['method'],
+  additionalProperties: false,
+};
+const validate = new AjvJsonSchemaValidator().getValidator(inputSchema);
+
+const contact = process.env.NCBI_EMAIL?.trim();
+const api = axios.create({
+  baseURL: 'https://eutils.ncbi.nlm.nih.gov/entrez/eutils',
   timeout: 30000,
   headers: {
     Accept: 'application/json',
     'User-Agent': 'NCBI-MCP-Server/1.0.0',
   },
-  params: COMMON_PARAMS,
+  params: {
+    tool: 'ncbi-mcp-server',
+    retmode: 'json',
+    ...(contact ? { email: contact } : {}),
+  },
 });
 
-// ---------------------------------------------------------------------------
-// Method handlers
-// ---------------------------------------------------------------------------
+// Queue every request start, including summaries, across concurrent tool calls.
+let nextStart = Promise.resolve();
+api.interceptors.request.use(async (config) => {
+  const turn = nextStart;
+  nextStart = turn.then(() => delay(350));
+  await turn;
+  return config;
+});
 
-async function searchGene(args: Record<string, unknown>) {
-  const query = args.query as string | undefined;
-  if (!query) return err('query is required');
-  const limit = (args.limit as number) ?? 10;
+type RecordData = Record<string, unknown>;
 
-  const searchRes = await api.get('/esearch.fcgi', {
-    params: { db: 'gene', term: query, retmax: limit, retmode: 'json' },
+function record(value: unknown, source: string): RecordData {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error(`Invalid ${source} response`);
+  const data = value as RecordData;
+  if (data.error || data.ERROR)
+    throw new Error(`NCBI reported an error in ${source}`);
+  return data;
+}
+
+function ids(value: unknown, source: string): string[] {
+  if (
+    !Array.isArray(value) ||
+    value.some((id) => typeof id !== 'string' || !/^[1-9][0-9]*$/.test(id))
+  )
+    throw new Error(`Invalid ${source} identifiers`);
+  return value;
+}
+
+async function request(
+  endpoint: string,
+  params: Record<string, string | number>,
+) {
+  const { data } = await api.get<unknown>(endpoint, { params });
+  return record(data, endpoint);
+}
+
+async function summaries(db: string, identifiers: string[]) {
+  const response = await request('/esummary.fcgi', {
+    db,
+    id: identifiers.join(','),
   });
+  const result = record(response.result, 'ESummary');
+  const uids = ids(result.uids, 'ESummary');
+  if (!uids.length) throw new Error('No matching summary found');
+  const byId = new Map(
+    uids.map((uid) => {
+      const row = record(result[uid], 'ESummary record');
+      if (row.uid !== uid) throw new Error('Mismatched summary identifier');
+      return [uid, row] as const;
+    }),
+  );
+  if (uids.length !== identifiers.length || byId.size !== uids.length)
+    throw new Error('Incomplete summary response');
+  return identifiers.map((id) => {
+    if (db === 'protein' && !/^[0-9]+$/.test(id)) {
+      const row = byId.get(uids[0])!;
+      // PDB chain names can be case-sensitive. Accept an exact match first.
+      const names = [row.caption, row.accessionversion];
+      const canonical = /^[0-9][A-Za-z0-9]{3}_/.test(id)
+        ? id.slice(0, 4).toUpperCase() + id.slice(4)
+        : id.toUpperCase();
+      if (!names.includes(id) && !names.includes(canonical))
+        throw new Error('Mismatched protein accession');
+      return row;
+    }
+    const row = byId.get(id);
+    if (!row) throw new Error('Missing requested summary');
+    return row;
+  });
+}
 
-  const idList: string[] = searchRes.data?.esearchresult?.idlist ?? [];
-  if (idList.length === 0) {
-    return txt({ query, total: 0, results: [] });
+async function search(db: string, query: string, limit: number) {
+  const response = await request('/esearch.fcgi', {
+    db,
+    term: query,
+    retmax: limit,
+  });
+  const result = record(response.esearchresult, 'ESearch');
+  const list = ids(result.idlist, 'ESearch');
+  const total =
+    typeof result.count === 'string' && /^[0-9]+$/.test(result.count)
+      ? Number(result.count)
+      : result.count;
+  if (
+    typeof total !== 'number' ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    list.length !== Math.min(limit, total) ||
+    new Set(list).size !== list.length
+  )
+    throw new Error('Invalid or incomplete ESearch results');
+  if (result.errorlist) {
+    const errors = record(result.errorlist, 'ESearch diagnostics');
+    // Entrez also reports an unmatched phrase for a genuine empty search.
+    for (const [key, values] of Object.entries(errors)) {
+      if (key === 'phrasesnotfound' && total === 0) continue;
+      if (!Array.isArray(values) || values.length)
+        throw new Error('NCBI could not apply the complete search term');
+    }
   }
-
-  await delay(350);
-
-  const summaryRes = await api.get('/esummary.fcgi', {
-    params: { db: 'gene', id: idList.join(','), retmode: 'json' },
-  });
-
-  const result = summaryRes.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  const genes = uids.map((uid: string) => result[uid]);
-
-  return txt({
+  const results = list.length ? await summaries(db, list) : [];
+  return {
     query,
-    total: searchRes.data?.esearchresult?.count ?? idList.length,
-    results: genes,
-  });
+    total,
+    results,
+    ...(result.warninglist ? { warnings: result.warninglist } : {}),
+  };
 }
 
-async function getGene(args: Record<string, unknown>) {
-  const geneId = args.gene_id as string | undefined;
-  if (!geneId) return err('gene_id is required');
-
-  const res = await api.get('/esummary.fcgi', {
-    params: { db: 'gene', id: geneId, retmode: 'json' },
-  });
-
-  const result = res.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  if (uids.length === 0) {
-    return err(`No gene found for ID: ${geneId}`);
+async function links(geneId: string, target: string) {
+  const db = target === 'nucleotide' ? 'nuccore' : target;
+  if (db === 'biosystems')
+    throw new Error(
+      'NCBI retired BioSystems. Choose an active link_db such as omim or pubmed.',
+    );
+  const data = await request('/elink.fcgi', { dbfrom: 'gene', db, id: geneId });
+  if (!Array.isArray(data.linksets) || data.linksets.length !== 1)
+    throw new Error('Invalid ELink response');
+  const set = record(data.linksets[0], 'ELink record');
+  const sources = ids(set.ids, 'ELink');
+  if (set.dbfrom !== 'gene' || sources.length !== 1 || sources[0] !== geneId)
+    throw new Error('Mismatched ELink source');
+  // A valid record without links omits linksetdbs.
+  if (set.linksetdbs !== undefined) {
+    if (!Array.isArray(set.linksetdbs)) throw new Error('Invalid ELink groups');
+    for (const entry of set.linksetdbs) {
+      const group = record(entry, 'ELink group');
+      if (group.dbto !== db) throw new Error('Mismatched ELink target');
+      ids(group.links, 'ELink');
+    }
   }
-
-  return txt(result[uids[0]]);
+  return data;
 }
 
-async function searchProtein(args: Record<string, unknown>) {
-  const query = args.query as string | undefined;
-  if (!query) return err('query is required');
-  const limit = (args.limit as number) ?? 10;
-
-  const searchRes = await api.get('/esearch.fcgi', {
-    params: { db: 'protein', term: query, retmax: limit, retmode: 'json' },
-  });
-
-  const idList: string[] = searchRes.data?.esearchresult?.idlist ?? [];
-  if (idList.length === 0) {
-    return txt({ query, total: 0, results: [] });
+async function invoke(args: RecordData) {
+  const checked = validate(args);
+  if (!checked.valid) throw new Error(checked.errorMessage);
+  const method = args.method as Method;
+  const fields = methodFields[method];
+  for (const key of Object.keys(args)) {
+    if (key !== 'method' && !fields.includes(key))
+      throw new Error(`Unexpected parameter ${key} for ${method}`);
   }
-
-  await delay(350);
-
-  const summaryRes = await api.get('/esummary.fcgi', {
-    params: { db: 'protein', id: idList.join(','), retmode: 'json' },
-  });
-
-  const result = summaryRes.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  const proteins = uids.map((uid: string) => result[uid]);
-
-  return txt({
-    query,
-    total: searchRes.data?.esearchresult?.count ?? idList.length,
-    results: proteins,
-  });
-}
-
-async function getProtein(args: Record<string, unknown>) {
-  const proteinId = args.protein_id as string | undefined;
-  if (!proteinId) return err('protein_id is required');
-
-  const res = await api.get('/esummary.fcgi', {
-    params: { db: 'protein', id: proteinId, retmode: 'json' },
-  });
-
-  const result = res.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  if (uids.length === 0) {
-    return err(`No protein found for ID: ${proteinId}`);
+  const value = args[fields[0]];
+  if (typeof value !== 'string')
+    throw new Error(`${fields[0]} is required for ${method}`);
+  switch (method) {
+    case 'get_gene':
+      return (await summaries('gene', [value]))[0];
+    case 'get_protein':
+      return (await summaries('protein', [value]))[0];
+    case 'get_gene_links':
+      return links(
+        value,
+        typeof args.link_db === 'string' ? args.link_db.toLowerCase() : 'omim',
+      );
+    default:
+      return search(
+        searches[method],
+        value.trim(),
+        typeof args.limit === 'number' ? args.limit : 10,
+      );
   }
-
-  return txt(result[uids[0]]);
 }
-
-async function searchNucleotide(args: Record<string, unknown>) {
-  const query = args.query as string | undefined;
-  if (!query) return err('query is required');
-  const limit = (args.limit as number) ?? 10;
-
-  const searchRes = await api.get('/esearch.fcgi', {
-    params: { db: 'nucleotide', term: query, retmax: limit, retmode: 'json' },
-  });
-
-  const idList: string[] = searchRes.data?.esearchresult?.idlist ?? [];
-  if (idList.length === 0) {
-    return txt({ query, total: 0, results: [] });
-  }
-
-  await delay(350);
-
-  const summaryRes = await api.get('/esummary.fcgi', {
-    params: { db: 'nucleotide', id: idList.join(','), retmode: 'json' },
-  });
-
-  const result = summaryRes.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  const sequences = uids.map((uid: string) => result[uid]);
-
-  return txt({
-    query,
-    total: searchRes.data?.esearchresult?.count ?? idList.length,
-    results: sequences,
-  });
-}
-
-async function getGeneLinks(args: Record<string, unknown>) {
-  const geneId = args.gene_id as string | undefined;
-  if (!geneId) return err('gene_id is required');
-  const linkDb = (args.link_db as string) ?? 'biosystems';
-
-  const res = await api.get('/elink.fcgi', {
-    params: { dbfrom: 'gene', db: linkDb, id: geneId, retmode: 'json' },
-  });
-
-  return txt(res.data);
-}
-
-async function searchOmim(args: Record<string, unknown>) {
-  const query = args.query as string | undefined;
-  if (!query) return err('query is required');
-  const limit = (args.limit as number) ?? 10;
-
-  const searchRes = await api.get('/esearch.fcgi', {
-    params: { db: 'omim', term: query, retmax: limit, retmode: 'json' },
-  });
-
-  const idList: string[] = searchRes.data?.esearchresult?.idlist ?? [];
-  if (idList.length === 0) {
-    return txt({ query, total: 0, results: [] });
-  }
-
-  await delay(350);
-
-  const summaryRes = await api.get('/esummary.fcgi', {
-    params: { db: 'omim', id: idList.join(','), retmode: 'json' },
-  });
-
-  const result = summaryRes.data?.result ?? {};
-  const uids: string[] = result.uids ?? [];
-  const entries = uids.map((uid: string) => result[uid]);
-
-  return txt({
-    query,
-    total: searchRes.data?.esearchresult?.count ?? idList.length,
-    results: entries,
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Server setup
-// ---------------------------------------------------------------------------
-
-const METHODS = [
-  'search_gene',
-  'get_gene',
-  'search_protein',
-  'get_protein',
-  'search_nucleotide',
-  'get_gene_links',
-  'search_omim',
-] as const;
 
 const server = new Server(
   { name: 'ncbi-server', version: '1.0.0' },
   { capabilities: { tools: {} } },
 );
-
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
       name: 'ncbi_data',
       description:
-        'Query NCBI databases (Gene, Protein, Nucleotide, OMIM) via the Entrez E-utilities API. Choose a method and supply its parameters.',
-      inputSchema: {
-        type: 'object' as const,
-        properties: {
-          method: {
-            type: 'string',
-            enum: METHODS as unknown as string[],
-            description: [
-              'search_gene - Search NCBI Gene database by query term',
-              'get_gene - Get gene details by NCBI Gene ID',
-              'search_protein - Search NCBI Protein database by query term',
-              'get_protein - Get protein details by Protein ID',
-              'search_nucleotide - Search nucleotide sequences by query term',
-              'get_gene_links - Get related links for a gene (pathways, diseases, etc.)',
-              'search_omim - Search OMIM for genetic disorders',
-            ].join('\n'),
-          },
-          query: {
-            type: 'string',
-            description:
-              'Search term for search_gene, search_protein, search_nucleotide, search_omim.',
-          },
-          gene_id: {
-            type: 'string',
-            description:
-              'NCBI Gene ID for get_gene and get_gene_links (e.g., "7157" for TP53).',
-          },
-          protein_id: {
-            type: 'string',
-            description:
-              'NCBI Protein ID for get_protein (e.g., "119395734").',
-          },
-          link_db: {
-            type: 'string',
-            description:
-              'Target database for get_gene_links (default: "biosystems"). Examples: biosystems, omim, pubmed, snp.',
-          },
-          limit: {
-            type: 'integer',
-            description:
-              'Maximum number of results for search methods (default: 10).',
-          },
-        },
-        required: ['method'],
-      },
+        'Search Gene, Protein, Nucleotide or OMIM summaries with query and optional limit. Look up one gene_id or protein_id, or use get_gene_links with gene_id and optional link_db.',
+      inputSchema,
     },
   ],
 }));
-
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
-  if (request.params.name !== 'ncbi_data') {
-    return err(`Unknown tool: ${request.params.name}`);
-  }
-
-  const args = (request.params.arguments ?? {}) as Record<string, unknown>;
-  const method = args.method as string;
-
+server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
-    switch (method) {
-      case 'search_gene':
-        return await searchGene(args);
-      case 'get_gene':
-        return await getGene(args);
-      case 'search_protein':
-        return await searchProtein(args);
-      case 'get_protein':
-        return await getProtein(args);
-      case 'search_nucleotide':
-        return await searchNucleotide(args);
-      case 'get_gene_links':
-        return await getGeneLinks(args);
-      case 'search_omim':
-        return await searchOmim(args);
-      default:
-        return err(`Unknown method: ${method}. Valid: ${METHODS.join(', ')}`);
-    }
-  } catch (e: unknown) {
-    const axErr = e as AxiosError;
-    if (axErr.response) {
-      return err(`NCBI API ${axErr.response.status}: ${axErr.response.statusText}`);
-    }
-    return err(e instanceof Error ? e.message : String(e));
+    if (params.name !== 'ncbi_data') throw new Error('Unknown NCBI tool');
+    const data = await invoke(params.arguments ?? {});
+    return { content: [{ type: 'text', text: JSON.stringify(data) }] };
+  } catch (error) {
+    let message =
+      error instanceof Error ? error.message : 'NCBI request failed';
+    if (axios.isAxiosError(error))
+      message = error.response
+        ? `NCBI API returned HTTP ${error.response.status}`
+        : 'NCBI connection failed or timed out';
+    return {
+      isError: true,
+      content: [{ type: 'text', text: JSON.stringify({ error: message }) }],
+    };
   }
 });
 
-async function main() {
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error('NCBI E-utilities MCP Server running on stdio');
-}
-
-main().catch((e) => {
-  console.error('Server error:', e);
-  process.exit(1);
-});
+await server.connect(new StdioServerTransport());

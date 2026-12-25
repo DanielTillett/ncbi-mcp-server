@@ -9,18 +9,24 @@ Model Context Protocol (MCP) server for NCBI E-utilities — access Gene, Protei
 - Gene search and lookup (symbols, descriptions, genomic locations)
 - Protein sequence search and metadata
 - Nucleotide sequence search
-- Cross-database gene links (pathways, diseases, literature)
+- Cross-database gene links to OMIM and PubMed
 - OMIM genetic disorder search
 
 ## Installation
 
 ```bash
+git clone https://github.com/DanielTillett/ncbi-mcp-server.git
 cd ncbi-mcp-server
-npm install
-npm run build
+nvm use  # Node.js 26
+npm ci
+npm test  # builds the server and runs offline stdio tests
 ```
 
 ## Usage
+
+Set `NCBI_EMAIL` in the server environment to supply a contact address with requests. If unset or blank, the server omits the address. Each server process spaces all E-utilities requests at least 350 ms apart. If several processes share an IP address, coordinate their traffic to stay within [NCBI’s request limits](https://www.ncbi.nlm.nih.gov/books/NBK25499/).
+
+Configure an MCP client to launch the compiled server.
 
 ```json
 {
@@ -35,7 +41,9 @@ npm run build
 
 ## Tool: ncbi_data
 
-Single unified tool with multiple methods accessed via the `method` parameter.
+Choose a `method` and supply only its parameters. Search methods take a non-blank `query` and an optional integer `limit` from 1 to 100 (default 10). The response contains `query`, a numeric `total`, ranked `results` and any NCBI `warnings`. Previously, non-zero totals could be strings.
+
+Lookups take one string identifier. For example, pass a gene search result’s `uid` as `gene_id`. Missing documents, invalid input and upstream errors set MCP `isError`. A valid search with no matches returns an empty list.
 
 ### Methods
 
@@ -82,7 +90,7 @@ Returns: protein accession, title, organism, length.
 
 #### 4. get_protein
 
-Get protein details by accession or GI number.
+Get protein metadata using a single accession, PDB chain identifier (such as `1TUP_A`), legacy protein name or numeric UID. Preserve the case of the chain name.
 
 ```json
 {
@@ -91,7 +99,7 @@ Get protein details by accession or GI number.
 }
 ```
 
-Returns: full protein metadata and annotations.
+Returns a protein summary including the accession and version.
 
 #### 5. search_nucleotide
 
@@ -109,17 +117,17 @@ Returns: accession, title, organism, sequence length.
 
 #### 6. get_gene_links
 
-Get cross-database links for a gene (pathways, diseases, etc.).
+Look up linked identifiers for one gene. The default `link_db` is now `omim` because [NCBI retired BioSystems](https://ncbiinsights.ncbi.nlm.nih.gov/2021/08/10/retire-biosystems-database/). Explicit `biosystems` requests return an error. Other targets include `pubmed`, `snp` and `nuccore`.
 
 ```json
 {
   "method": "get_gene_links",
   "gene_id": "673",
-  "link_db": "biosystems"
+  "link_db": "omim"
 }
 ```
 
-Returns: linked database records with IDs.
+Read linked IDs from `linksets[].linksetdbs[].links`. NCBI may omit `linksetdbs` when no links exist. This does not verify that a gene exists. Use `get_gene` for that check.
 
 #### 7. search_omim
 
@@ -133,12 +141,12 @@ Search OMIM (Online Mendelian Inheritance in Man) for genetic disorders.
 }
 ```
 
-Returns: OMIM ID, title, disorder description.
+Returns OMIM summary fields such as the UID, title and alternative titles.
 
 ## Data Source
 
 - **API**: https://eutils.ncbi.nlm.nih.gov/entrez/eutils
-- **Databases**: Gene, Protein, Nucleotide, OMIM, and 40+ others
+- **Search databases**: Gene, Protein, Nucleotide and OMIM
 - **Rate limits**: 3 requests/second without API key
 
 ## License
