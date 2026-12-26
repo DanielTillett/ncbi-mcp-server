@@ -153,3 +153,10 @@ test('paces concurrent calls without a configured email', async (t) => {
   for (let i = 1; i < starts.length; i++)
     assert.ok(starts[i] - starts[i - 1] >= 330);
 });
+
+test('retains matches for an unmatched phrase but rejects dropped fields', async () => {
+  const page = await call('search_gene', { query: 'mixed' });
+  assert.equal(page.results.length, 1);
+  assert.deepEqual(page.unmatched_phrases, ['unknown']);
+  await assert.rejects(call('search_gene', { query: 'rejected' }), /complete search term/);
+});

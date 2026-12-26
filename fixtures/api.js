@@ -19,6 +19,15 @@ axios.defaults.adapter = async (config) => {
   if (config.url === '/esearch.fcgi') {
     const search = (page) => ok({ esearchresult: page });
     switch (term) {
+      case 'mixed':
+      case 'rejected':
+        return search({
+          count: '1',
+          idlist: ['11'],
+          errorlist: term === 'mixed'
+            ? { phrasesnotfound: ['unknown'] }
+            : { fieldsnotfound: ['fake'] },
+        });
       case 'empty':
         return search({
           count: '0',

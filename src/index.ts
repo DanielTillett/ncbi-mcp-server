@@ -176,9 +176,9 @@ async function search(db: string, query: string, limit: number) {
     throw new Error('Invalid or incomplete ESearch results');
   if (result.errorlist) {
     const errors = record(result.errorlist, 'ESearch diagnostics');
-    // Entrez also reports an unmatched phrase for a genuine empty search.
+    // An OR search may have both matches and unmatched phrases.
     for (const [key, values] of Object.entries(errors)) {
-      if (key === 'phrasesnotfound' && total === 0) continue;
+      if (key === 'phrasesnotfound' && Array.isArray(values)) continue;
       if (!Array.isArray(values) || values.length)
         throw new Error('NCBI could not apply the complete search term');
     }
@@ -188,6 +188,8 @@ async function search(db: string, query: string, limit: number) {
     query,
     total,
     results,
+    ...(Array.isArray((result.errorlist as Record<string, unknown>)?.phrasesnotfound) &&
+      { unmatched_phrases: (result.errorlist as Record<string, unknown>).phrasesnotfound }),
     ...(result.warninglist ? { warnings: result.warninglist } : {}),
   };
 }
