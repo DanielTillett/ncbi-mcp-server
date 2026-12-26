@@ -1,45 +1,68 @@
-# NCBI MCP Server
+# NCBI MCP server
 
-Model Context Protocol (MCP) server for NCBI E-utilities — access Gene, Protein, Nucleotide, and OMIM databases from the National Center for Biotechnology Information.
+Search NCBI records and follow links between Gene, Protein, Nucleotide and OMIM.
 
-## Features
+Set `NCBI_EMAIL` to supply a contact address for E-utilities. Record the source database with each numeric ID.
 
-- **Single unified tool** (`ncbi_data`) with 7 methods
-- No API key required — uses the public NCBI E-utilities
-- Gene search and lookup (symbols, descriptions, genomic locations)
-- Protein sequence search and metadata
-- Nucleotide sequence search
-- Cross-database gene links to OMIM and PubMed
-- OMIM genetic disorder search
+## Connect a client
 
-## Installation
+Use Node.js 26 or later. Run these commands in the repository directory.
 
-```bash
-git clone https://github.com/DanielTillett/ncbi-mcp-server.git
-cd ncbi-mcp-server
-nvm use  # Node.js 26
+```sh
 npm ci
-npm test  # builds the server and runs offline stdio tests
+npm test
 ```
 
-## Usage
-
-Set `NCBI_EMAIL` in the server environment to supply a contact address with requests. If unset or blank, the server omits the address. Each server process spaces all E-utilities requests at least 350 ms apart. If several processes share an IP address, coordinate their traffic to stay within [NCBI’s request limits](https://www.ncbi.nlm.nih.gov/books/NBK25499/).
-
-Configure an MCP client to launch the compiled server.
+Replace `/absolute/path/to` with the directory that contains your checkout. Add this entry to your client’s Model Context Protocol (MCP) configuration. The client starts the server over standard input and output.
 
 ```json
 {
   "mcpServers": {
     "ncbi": {
       "command": "node",
-      "args": ["/path/to/ncbi-mcp-server/build/index.js"]
+      "args": [
+        "/absolute/path/to/ncbi-mcp-server/build/index.js"
+      ]
     }
   }
 }
 ```
 
-## Tool: ncbi_data
+## Try a request
+
+Select `ncbi_data` in your MCP client. Pass this JSON as the tool arguments.
+
+```json
+{
+  "method": "search_gene",
+  "query": "HBB[gene] AND human[orgn]",
+  "limit": 1
+}
+```
+
+## Use with BioClaw
+
+Set `NCBI_MCP_SERVER_PATH` in BioClaw’s `.env` to the absolute path of this checkout. Run `npm run test:ncbi` from BioClaw to check the [whole suite](https://github.com/DanielTillett/bioclaw/blob/main/docs/servers.md). Prepare the other servers in the suite first.
+
+## Operation reference
+
+The server exposes 1 tool and 7 operations.
+
+### `ncbi_data`
+
+Pass one of these values in `method`. Use `tools/list` to check the input schema. Each row shows the other fields in one example request. A dash means the example used only `method`.
+
+| Method | Example fields |
+| --- | --- |
+| `search_gene` | `query`, `limit` |
+| `get_gene` | `gene_id` |
+| `search_protein` | `query`, `limit` |
+| `get_protein` | `protein_id` |
+| `search_nucleotide` | `query`, `limit` |
+| `get_gene_links` | `gene_id`, `link_db` |
+| `search_omim` | `query`, `limit` |
+
+## Parameters for `ncbi_data`
 
 Choose a `method` and supply only its parameters. Search methods take a non-blank `query` and an optional integer `limit` from 1 to 100 (default 10). The response contains `query`, a numeric `total`, ranked `results` and any NCBI `warnings`. Previously, non-zero totals could be strings.
 
@@ -143,7 +166,7 @@ Search OMIM (Online Mendelian Inheritance in Man) for genetic disorders.
 
 Returns OMIM summary fields such as the UID, title and alternative titles.
 
-## Data Source
+## Data source
 
 - **API**: https://eutils.ncbi.nlm.nih.gov/entrez/eutils
 - **Search databases**: Gene, Protein, Nucleotide and OMIM
