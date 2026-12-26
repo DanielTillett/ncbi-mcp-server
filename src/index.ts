@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { calls, callSignal } from './call-scope.js';
 
-import { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delayForSlot } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -83,11 +84,24 @@ const api = axios.create({
 });
 
 // Queue every request start, including summaries, across concurrent tool calls.
-let nextStart = Promise.resolve();
+let slot = Promise.resolve();
+let lastStart = -Infinity;
+async function pace() {
+  const signal = callSignal();
+  const ready = slot.then(async () => {
+    signal?.throwIfAborted();
+    let remaining;
+    while ((remaining = lastStart + 350 - performance.now()) > 0)
+      await delayForSlot(Math.ceil(remaining), undefined, { signal });
+    signal?.throwIfAborted();
+    lastStart = performance.now();
+  });
+  slot = ready.catch(() => {});
+  await ready;
+}
 api.interceptors.request.use(async (config) => {
-  const turn = nextStart;
-  nextStart = turn.then(() => delay(350));
-  await turn;
+  await pace();
+  config.signal = callSignal(config.signal as AbortSignal | undefined);
   return config;
 });
 
@@ -264,7 +278,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
   ],
 }));
-server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+server.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => calls.run(extra.signal, async () => {
   try {
     if (params.name !== 'ncbi_data') throw new Error('Unknown NCBI tool');
     const data = await invoke(params.arguments ?? {});
@@ -281,6 +295,6 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       content: [{ type: 'text', text: JSON.stringify({ error: message }) }],
     };
   }
-});
+}));
 
 await server.connect(new StdioServerTransport());
